@@ -39,6 +39,7 @@ final class SharedLibraryLoader
         return "/native/libagrona-" + arch + "-" + SystemUtil.osName() + ".so";
     }
 
+    @SuppressWarnings("restricted")
     static boolean load()
     {
         // The native library is currently only built for Linux

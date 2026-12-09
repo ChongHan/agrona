@@ -185,7 +185,7 @@ subprojects {
         toolchain {
             languageVersion = JavaLanguageVersion.of(buildJavaVersion)
         }
-        sourceCompatibility = 17
+        sourceCompatibility = 25
     }
 
     tasks.withType(Sign).configureEach {
@@ -210,6 +210,7 @@ subprojects {
     test {
         jvmArgs('--add-opens', 'java.base/jdk.internal.misc=ALL-UNNAMED')
         jvmArgs('--add-opens', 'java.base/java.util.zip=ALL-UNNAMED')
+        jvmArgs('--enable-native-access=ALL-UNNAMED')
 
         if (buildJavaVersion >= 21) {
             jvmArgs('-XX:+EnableDynamicAgentLoading')
@@ -537,7 +538,7 @@ project(':agrona-concurrency-tests') {
         dependsOn shadowJar
         classpath = files(tasks.shadowJar)
         workingDir = layout.buildDirectory.get()
-        args = ['-jvmArgs', '--add-opens java.base/jdk.internal.misc=ALL-UNNAMED -Dagrona.disable.bounds.checks=true -Dagrona.strict.alignment.checks=true -XX:+UseParallelGC', '-r', 'reports/jcstress']
+        args = ['-jvmArgs', '--add-opens java.base/jdk.internal.misc=ALL-UNNAMED --enable-native-access=ALL-UNNAMED -Dagrona.disable.bounds.checks=true -Dagrona.strict.alignment.checks=true -XX:+UseParallelGC', '-r', 'reports/jcstress']
         standardOutput = new NullOutputStream()
         errorOutput = new NullOutputStream()
     }

@@ -38,6 +38,7 @@ class ReferencesTest
     }
 
     @Test
+    @SuppressWarnings("identity")
     void validateIsReferringTo()
     {
         final Long objOne = 42L;
