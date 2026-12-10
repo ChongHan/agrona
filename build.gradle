@@ -207,7 +207,8 @@ subprojects {
         options.deprecation = true
     }
 
-    test {
+    // Every test task, so that ringBufferTest runs as test does.
+    tasks.withType(Test).configureEach {
         jvmArgs('--add-opens', 'java.base/jdk.internal.misc=ALL-UNNAMED')
         jvmArgs('--add-opens', 'java.base/java.util.zip=ALL-UNNAMED')
         jvmArgs('--enable-native-access=ALL-UNNAMED')
@@ -220,7 +221,7 @@ subprojects {
             jvmArgs('-Djdk.reflect.allowNonSerializableConstruction=true')
         }
 
-        def baseLogFileName = "${layout.buildDirectory.get()}/${layout.projectDirectory.asFile.getName()}-${test.name}-%p"
+        def baseLogFileName = "${layout.buildDirectory.get()}/${layout.projectDirectory.asFile.getName()}-${name}-%p"
         jvmArgs("-XX:MaxDirectMemorySize=2g",
                 "-Xms2048m",
                 "-Xmx2048m",
@@ -389,6 +390,19 @@ project(':agrona') {
 
             dependsOn project(':agrona-native-lib').tasks.named('compileNative')
         }
+    }
+
+    // Agrona's tests of the ring buffers Mino replaces, and the checks that they test Mino.
+    tasks.register('ringBufferTest', Test) {
+        description = 'Runs the tests of the ring buffers adapted over Mino.'
+        group = 'verification'
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath
+        filter {
+            includeTestsMatching 'org.agrona.concurrent.ringbuffer.ManyToOneRingBufferTest'
+            includeTestsMatching 'org.agrona.concurrent.ringbuffer.MinoAdapterTest'
+        }
+        jvmArgs("-javaagent:${mockitoAgent.asPath}")
     }
 
     def generatedDir = file("${layout.buildDirectory.get()}/generated-src")

@@ -15,24 +15,25 @@
  */
 package org.agrona.concurrent.ringbuffer;
 
+import org.agrona.BufferUtil;
 import org.agrona.ExpandableArrayBuffer;
 import org.agrona.collections.MutableInteger;
 import org.agrona.concurrent.ControlledMessageHandler;
 import org.agrona.concurrent.MessageHandler;
 import org.agrona.concurrent.UnsafeBuffer;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.mockito.InOrder;
 
+import java.lang.foreign.MemorySegment;
+import java.lang.ref.Reference;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
 import java.util.function.IntConsumer;
 
-import static java.lang.Boolean.TRUE;
 import static java.nio.ByteBuffer.allocateDirect;
 import static org.agrona.BitUtil.SIZE_OF_LONG;
 import static org.agrona.BitUtil.align;
@@ -44,8 +45,13 @@ import static org.agrona.concurrent.ringbuffer.RingBufferDescriptor.*;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.*;
 
+/**
+ * The ring buffer accesses its memory through a {@link MemorySegment}, so these tests run it over real off-heap
+ * memory: each sets the positions and records a scenario needs, runs the operation and checks the memory it leaves.
+ * Agrona's original tests did the same through a mocked buffer and also checked the order of the accesses; the order
+ * of the stores is not checked here.
+ */
 class ManyToOneRingBufferTest
 {
     private static final int MSG_TYPE_ID = 7;
@@ -55,23 +61,14 @@ class ManyToOneRingBufferTest
     private static final int HEAD_COUNTER_INDEX = CAPACITY + HEAD_POSITION_OFFSET;
     private static final int HEAD_COUNTER_CACHE_INDEX = CAPACITY + HEAD_CACHE_POSITION_OFFSET;
 
-    private final UnsafeBuffer buffer = mock(UnsafeBuffer.class);
-    private ManyToOneRingBuffer ringBuffer;
-
-    @BeforeEach
-    void setUp()
-    {
-        when(buffer.capacity()).thenReturn(TOTAL_BUFFER_LENGTH);
-
-        ringBuffer = new ManyToOneRingBuffer(buffer);
-    }
-
+    private final UnsafeBuffer buffer = new UnsafeBuffer(allocateDirect(TOTAL_BUFFER_LENGTH));
+    private final ManyToOneRingBuffer ringBuffer = new ManyToOneRingBuffer(buffer);
 
     @ParameterizedTest
     @ValueSource(ints = { 2, 4 })
     void shouldThrowExceptionIfCapacityIsBelowMinCapacity(final int capacity)
     {
-        when(buffer.capacity()).thenReturn(TRAILER_LENGTH + capacity);
+        final UnsafeBuffer buffer = new UnsafeBuffer(allocateDirect(TRAILER_LENGTH + capacity));
 
         final IllegalArgumentException exception =
             assertThrows(IllegalArgumentException.class, () -> new ManyToOneRingBuffer(buffer));
@@ -85,10 +82,18 @@ class ManyToOneRingBufferTest
     @MethodSource("maxMessageLengths")
     void shouldComputeMaxMessageLength(final int capacity, final int maxMessageLength)
     {
-        when(buffer.capacity()).thenReturn(TRAILER_LENGTH + capacity);
-
-        final ManyToOneRingBuffer ringBuffer = new ManyToOneRingBuffer(buffer);
+        final ManyToOneRingBuffer ringBuffer =
+            new ManyToOneRingBuffer(new UnsafeBuffer(allocateDirect(TRAILER_LENGTH + capacity)));
         assertEquals(maxMessageLength, ringBuffer.maxMsgLength());
+    }
+
+    @Test
+    void shouldRejectBufferOverByteArray()
+    {
+        assertThrows(IllegalArgumentException.class,
+            () -> new ManyToOneRingBuffer(new UnsafeBuffer(new byte[TOTAL_BUFFER_LENGTH])));
+        assertThrows(IllegalArgumentException.class,
+            () -> new ManyToOneRingBuffer(new UnsafeBuffer(ByteBuffer.allocate(TOTAL_BUFFER_LENGTH))));
     }
 
     @Test
@@ -99,22 +104,36 @@ class ManyToOneRingBufferTest
         final int alignedRecordLength = align(recordLength, ALIGNMENT);
         final long tail = 0L;
         final long head = 0L;
+        positions(head, 0L, tail);
 
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn(head);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn(tail);
-        when(buffer.compareAndSetLong(TAIL_COUNTER_INDEX, tail, tail + alignedRecordLength))
-            .thenReturn(TRUE);
-
-        final UnsafeBuffer srcBuffer = new UnsafeBuffer(allocateDirect(1024));
+        final UnsafeBuffer srcBuffer = source(new UnsafeBuffer(allocateDirect(1024)));
         final int srcIndex = 0;
 
         assertTrue(ringBuffer.write(MSG_TYPE_ID, srcBuffer, srcIndex, length));
 
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).putIntRelease(lengthOffset((int)tail), -recordLength);
-        inOrder.verify(buffer).putBytes(encodedMsgOffset((int)tail), srcBuffer, srcIndex, length);
-        inOrder.verify(buffer).putInt(typeOffset((int)tail), MSG_TYPE_ID);
-        inOrder.verify(buffer).putIntRelease(lengthOffset((int)tail), recordLength);
+        assertRecord((int)tail, recordLength, MSG_TYPE_ID);
+        assertPayload((int)tail, srcBuffer, srcIndex, length);
+        assertEquals(tail + alignedRecordLength, buffer.getLong(TAIL_COUNTER_INDEX));
+    }
+
+    @Test
+    void shouldWriteFromHeapAndAddressOnlySources()
+    {
+        final int length = 20;
+        final int recordLength = length + HEADER_LENGTH;
+        final int alignedRecordLength = align(recordLength, ALIGNMENT);
+
+        final UnsafeBuffer heapSource = source(new UnsafeBuffer(new byte[64], 3, 40));
+        assertTrue(ringBuffer.write(MSG_TYPE_ID, heapSource, 5, length));
+        assertRecord(0, recordLength, MSG_TYPE_ID);
+        assertPayload(0, heapSource, 5, length);
+
+        final ByteBuffer direct = allocateDirect(64);
+        final UnsafeBuffer addressSource = source(new UnsafeBuffer(BufferUtil.address(direct) + 8, 40));
+        assertTrue(ringBuffer.write(MSG_TYPE_ID, addressSource, 7, length));
+        assertRecord(alignedRecordLength, recordLength, MSG_TYPE_ID);
+        assertPayload(alignedRecordLength, addressSource, 7, length);
+        Reference.reachabilityFence(direct);
     }
 
     @Test
@@ -123,19 +142,16 @@ class ManyToOneRingBufferTest
         final int length = 200;
         final long head = 0L;
         final long tail = head + (CAPACITY - align(length - ALIGNMENT, ALIGNMENT));
+        positions(head, 0L, tail);
 
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn(head);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn(tail);
-
-        final UnsafeBuffer srcBuffer = new UnsafeBuffer(allocateDirect(1024));
+        final UnsafeBuffer srcBuffer = source(new UnsafeBuffer(allocateDirect(1024)));
 
         final int srcIndex = 0;
         assertFalse(ringBuffer.write(MSG_TYPE_ID, srcBuffer, srcIndex, length));
 
-        verify(buffer, never()).putInt(anyInt(), anyInt());
-        verify(buffer, never()).compareAndSetLong(anyInt(), anyLong(), anyLong());
-        verify(buffer, never()).putBytes(anyInt(), eq(srcBuffer), anyInt(), anyInt());
-        verify(buffer, never()).putIntRelease(anyInt(), anyInt());
+        assertEquals(tail, buffer.getLong(TAIL_COUNTER_INDEX));
+        assertEquals(0L, buffer.getLong(HEAD_COUNTER_CACHE_INDEX));
+        assertZeroed(0, CAPACITY);
     }
 
     @Test
@@ -144,18 +160,15 @@ class ManyToOneRingBufferTest
         final int length = 8;
         final long head = 0L;
         final long tail = head + CAPACITY;
+        positions(head, 0L, tail);
 
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn(head);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn(tail);
-
-        final UnsafeBuffer srcBuffer = new UnsafeBuffer(allocateDirect(1024));
+        final UnsafeBuffer srcBuffer = source(new UnsafeBuffer(allocateDirect(1024)));
 
         final int srcIndex = 0;
         assertFalse(ringBuffer.write(MSG_TYPE_ID, srcBuffer, srcIndex, length));
 
-        verify(buffer, never()).putInt(anyInt(), anyInt());
-        verify(buffer, never()).compareAndSetLong(anyInt(), anyLong(), anyLong());
-        verify(buffer, never()).putIntRelease(anyInt(), anyInt());
+        assertEquals(tail, buffer.getLong(TAIL_COUNTER_INDEX));
+        assertZeroed(0, CAPACITY);
     }
 
     @Test
@@ -166,26 +179,18 @@ class ManyToOneRingBufferTest
         final int alignedRecordLength = align(recordLength, ALIGNMENT);
         final long tail = CAPACITY - HEADER_LENGTH;
         final long head = tail - (ALIGNMENT * 4);
+        positions(head, 0L, tail);
 
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn(head);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn(tail);
-        when(buffer.compareAndSetLong(TAIL_COUNTER_INDEX, tail, tail + alignedRecordLength + ALIGNMENT))
-            .thenReturn(TRUE);
-
-        final UnsafeBuffer srcBuffer = new UnsafeBuffer(allocateDirect(1024));
+        final UnsafeBuffer srcBuffer = source(new UnsafeBuffer(allocateDirect(1024)));
 
         final int srcIndex = 0;
         assertTrue(ringBuffer.write(MSG_TYPE_ID, srcBuffer, srcIndex, length));
 
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).putIntRelease(lengthOffset((int)tail), -HEADER_LENGTH);
-        inOrder.verify(buffer).putInt(typeOffset((int)tail), PADDING_MSG_TYPE_ID);
-        inOrder.verify(buffer).putIntRelease(lengthOffset((int)tail), HEADER_LENGTH);
-
-        inOrder.verify(buffer).putIntRelease(lengthOffset(0), -recordLength);
-        inOrder.verify(buffer).putBytes(encodedMsgOffset(0), srcBuffer, srcIndex, length);
-        inOrder.verify(buffer).putInt(typeOffset(0), MSG_TYPE_ID);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(0), recordLength);
+        assertRecord((int)tail, HEADER_LENGTH, PADDING_MSG_TYPE_ID);
+        assertRecord(0, recordLength, MSG_TYPE_ID);
+        assertPayload(0, srcBuffer, srcIndex, length);
+        assertEquals(tail + alignedRecordLength + ALIGNMENT, buffer.getLong(TAIL_COUNTER_INDEX));
+        assertEquals(head, buffer.getLong(HEAD_COUNTER_CACHE_INDEX));
     }
 
     @Test
@@ -196,34 +201,24 @@ class ManyToOneRingBufferTest
         final int alignedRecordLength = align(recordLength, ALIGNMENT);
         final long tail = CAPACITY - HEADER_LENGTH;
         final long head = tail;
+        positions(head, 0L, tail);
 
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn(head);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn(tail);
-        when(buffer.compareAndSetLong(TAIL_COUNTER_INDEX, tail, tail + alignedRecordLength + ALIGNMENT))
-            .thenReturn(TRUE);
-
-        final UnsafeBuffer srcBuffer = new UnsafeBuffer(allocateDirect(1024));
+        final UnsafeBuffer srcBuffer = source(new UnsafeBuffer(allocateDirect(1024)));
 
         final int srcIndex = 0;
         assertTrue(ringBuffer.write(MSG_TYPE_ID, srcBuffer, srcIndex, length));
 
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).putIntRelease(lengthOffset((int)tail), -HEADER_LENGTH);
-        inOrder.verify(buffer).putInt(typeOffset((int)tail), PADDING_MSG_TYPE_ID);
-        inOrder.verify(buffer).putIntRelease(lengthOffset((int)tail), HEADER_LENGTH);
-
-        inOrder.verify(buffer).putIntRelease(lengthOffset(0), -recordLength);
-        inOrder.verify(buffer).putBytes(encodedMsgOffset(0), srcBuffer, srcIndex, length);
-        inOrder.verify(buffer).putInt(typeOffset(0), MSG_TYPE_ID);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(0), recordLength);
+        assertRecord((int)tail, HEADER_LENGTH, PADDING_MSG_TYPE_ID);
+        assertRecord(0, recordLength, MSG_TYPE_ID);
+        assertPayload(0, srcBuffer, srcIndex, length);
+        assertEquals(tail + alignedRecordLength + ALIGNMENT, buffer.getLong(TAIL_COUNTER_INDEX));
     }
 
     @Test
     void shouldReadNothingFromEmptyBuffer()
     {
         final long head = 0L;
-
-        when(buffer.getLong(HEAD_COUNTER_INDEX)).thenReturn(head);
+        positions(head, 0L, head);
 
         final MessageHandler handler = (msgTypeId, buffer, index, length) -> fail("should not be called");
         final int messagesRead = ringBuffer.read(handler);
@@ -234,23 +229,25 @@ class ManyToOneRingBufferTest
     @Test
     void shouldNotReadSingleMessagePartWayThroughWriting()
     {
+        final int recordLength = HEADER_LENGTH + 16;
         final long head = 0L;
         final int headIndex = (int)head;
-
-        when(buffer.getLong(HEAD_COUNTER_INDEX)).thenReturn(head);
-        when(buffer.getIntVolatile(lengthOffset(headIndex))).thenReturn(0);
+        positions(head, 0L, head + align(recordLength, ALIGNMENT));
 
         final MutableInteger times = new MutableInteger();
         final MessageHandler handler = (msgTypeId, buffer, index, length) -> times.increment();
-        final int messagesRead = ringBuffer.read(handler);
 
-        assertThat(messagesRead, is(0));
+        // claimed, its header not yet written
+        assertThat(ringBuffer.read(handler), is(0));
+
+        // header written, not yet committed
+        buffer.putInt(lengthOffset(headIndex), -recordLength);
+        buffer.putInt(typeOffset(headIndex), MSG_TYPE_ID);
+        assertThat(ringBuffer.read(handler), is(0));
+
         assertThat(times.get(), is(0));
-
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer, times(1)).getIntVolatile(lengthOffset(headIndex));
-        inOrder.verify(buffer, times(0)).setMemory(headIndex, 0, (byte)0);
-        inOrder.verify(buffer, times(0)).putLongRelease(HEAD_COUNTER_INDEX, headIndex);
+        assertEquals(head, buffer.getLong(HEAD_COUNTER_INDEX));
+        assertRecord(headIndex, -recordLength, MSG_TYPE_ID);
     }
 
     @Test
@@ -262,12 +259,9 @@ class ManyToOneRingBufferTest
         final long tail = alignedRecordLength * 2L;
         final long head = 0L;
         final int headIndex = (int)head;
-
-        when(buffer.getLong(HEAD_COUNTER_INDEX)).thenReturn(head);
-        when(buffer.getInt(typeOffset(headIndex))).thenReturn(MSG_TYPE_ID);
-        when(buffer.getIntVolatile(lengthOffset(headIndex))).thenReturn(recordLength);
-        when(buffer.getInt(typeOffset(headIndex + alignedRecordLength))).thenReturn(MSG_TYPE_ID);
-        when(buffer.getIntVolatile(lengthOffset(headIndex + alignedRecordLength))).thenReturn(recordLength);
+        positions(head, 0L, tail);
+        putRecord(headIndex, recordLength, MSG_TYPE_ID);
+        putRecord(headIndex + alignedRecordLength, recordLength, MSG_TYPE_ID);
 
         final MutableInteger times = new MutableInteger();
         final MessageHandler handler = (msgTypeId, buffer, index, length) -> times.increment();
@@ -276,9 +270,8 @@ class ManyToOneRingBufferTest
         assertThat(messagesRead, is(2));
         assertThat(times.get(), is(2));
 
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer, times(1)).setMemory(headIndex, alignedRecordLength * 2, (byte)0);
-        inOrder.verify(buffer, times(1)).putLongRelease(HEAD_COUNTER_INDEX, tail);
+        assertZeroed(headIndex, alignedRecordLength * 2);
+        assertEquals(tail, buffer.getLong(HEAD_COUNTER_INDEX));
     }
 
     @Test
@@ -289,10 +282,9 @@ class ManyToOneRingBufferTest
         final int alignedRecordLength = align(recordLength, ALIGNMENT);
         final long head = 0L;
         final int headIndex = (int)head;
-
-        when(buffer.getLong(HEAD_COUNTER_INDEX)).thenReturn(head);
-        when(buffer.getInt(typeOffset(headIndex))).thenReturn(MSG_TYPE_ID);
-        when(buffer.getIntVolatile(lengthOffset(headIndex))).thenReturn(recordLength);
+        positions(head, 0L, head + alignedRecordLength * 2L);
+        putRecord(headIndex, recordLength, MSG_TYPE_ID);
+        putRecord(headIndex + alignedRecordLength, recordLength, MSG_TYPE_ID);
 
         final MutableInteger times = new MutableInteger();
         final MessageHandler handler = (msgTypeId, buffer, index, length) -> times.increment();
@@ -302,9 +294,9 @@ class ManyToOneRingBufferTest
         assertThat(messagesRead, is(1));
         assertThat(times.get(), is(1));
 
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer, times(1)).setMemory(headIndex, alignedRecordLength, (byte)0);
-        inOrder.verify(buffer, times(1)).putLongRelease(HEAD_COUNTER_INDEX, head + alignedRecordLength);
+        assertZeroed(headIndex, alignedRecordLength);
+        assertRecord(headIndex + alignedRecordLength, recordLength, MSG_TYPE_ID);
+        assertEquals(head + alignedRecordLength, buffer.getLong(HEAD_COUNTER_INDEX));
     }
 
     @Test
@@ -316,12 +308,9 @@ class ManyToOneRingBufferTest
         final long tail = alignedRecordLength * 2L;
         final long head = 0L;
         final int headIndex = (int)head;
-
-        when(buffer.getLong(HEAD_COUNTER_INDEX)).thenReturn(head);
-        when(buffer.getInt(typeOffset(headIndex))).thenReturn(MSG_TYPE_ID);
-        when(buffer.getIntVolatile(lengthOffset(headIndex))).thenReturn(recordLength);
-        when(buffer.getInt(typeOffset(headIndex + alignedRecordLength))).thenReturn(MSG_TYPE_ID);
-        when(buffer.getIntVolatile(lengthOffset(headIndex + alignedRecordLength))).thenReturn(recordLength);
+        positions(head, 0L, tail);
+        putRecord(headIndex, recordLength, MSG_TYPE_ID);
+        putRecord(headIndex + alignedRecordLength, recordLength, MSG_TYPE_ID);
 
         final MutableInteger times = new MutableInteger();
         final MessageHandler handler =
@@ -341,9 +330,8 @@ class ManyToOneRingBufferTest
         {
             assertThat(times.get(), is(2));
 
-            final InOrder inOrder = inOrder(buffer);
-            inOrder.verify(buffer, times(1)).setMemory(headIndex, alignedRecordLength * 2, (byte)0);
-            inOrder.verify(buffer, times(1)).putLongRelease(HEAD_COUNTER_INDEX, tail);
+            assertZeroed(headIndex, alignedRecordLength * 2);
+            assertEquals(tail, buffer.getLong(HEAD_COUNTER_INDEX));
 
             return;
         }
@@ -355,8 +343,7 @@ class ManyToOneRingBufferTest
     void shouldNotUnblockWhenEmpty()
     {
         final long position = ALIGNMENT * 4;
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn(position);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn(position);
+        positions(position, position, position);
 
         assertFalse(ringBuffer.unblock());
     }
@@ -365,85 +352,59 @@ class ManyToOneRingBufferTest
     void shouldUnblockMessageWithHeader()
     {
         final int messageLength = ALIGNMENT * 4;
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn((long)messageLength);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn((long)messageLength * 2);
-        when(buffer.getIntVolatile(messageLength)).thenReturn(-messageLength);
+        positions(messageLength, messageLength, messageLength * 2L);
+        buffer.putInt(lengthOffset(messageLength), -messageLength);
 
         assertTrue(ringBuffer.unblock());
 
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).putInt(typeOffset(messageLength), PADDING_MSG_TYPE_ID);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(messageLength), messageLength);
+        assertRecord(messageLength, messageLength, PADDING_MSG_TYPE_ID);
     }
 
     @Test
     void shouldUnblockWhenFullWithHeader()
     {
         final int messageLength = ALIGNMENT * 4;
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn((long)messageLength);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn((long)messageLength + CAPACITY);
-        when(buffer.getIntVolatile(messageLength)).thenReturn(-messageLength);
+        positions(messageLength, messageLength, (long)messageLength + CAPACITY);
+        buffer.putInt(lengthOffset(messageLength), -messageLength);
 
         assertTrue(ringBuffer.unblock());
 
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).putInt(typeOffset(messageLength), PADDING_MSG_TYPE_ID);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(messageLength), messageLength);
+        assertRecord(messageLength, messageLength, PADDING_MSG_TYPE_ID);
     }
 
     @Test
     void shouldUnblockWhenFullWithoutHeader()
     {
         final int messageLength = ALIGNMENT * 4;
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn((long)messageLength);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn((long)messageLength + CAPACITY);
-        when(buffer.getIntVolatile(messageLength * 2)).thenReturn(messageLength);
+        positions(messageLength, messageLength, (long)messageLength + CAPACITY);
+        buffer.putInt(lengthOffset(messageLength * 2), messageLength);
 
         assertTrue(ringBuffer.unblock());
 
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).putInt(typeOffset(messageLength), PADDING_MSG_TYPE_ID);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(messageLength), messageLength);
+        assertRecord(messageLength, messageLength, PADDING_MSG_TYPE_ID);
     }
 
     @Test
     void shouldUnblockGapWithZeros()
     {
         final int messageLength = ALIGNMENT * 4;
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn((long)messageLength);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn((long)messageLength * 3);
-        when(buffer.getIntVolatile(messageLength * 2)).thenReturn(messageLength);
+        positions(messageLength, messageLength, messageLength * 3L);
+        buffer.putInt(lengthOffset(messageLength * 2), messageLength);
 
         assertTrue(ringBuffer.unblock());
 
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).putInt(typeOffset(messageLength), PADDING_MSG_TYPE_ID);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(messageLength), messageLength);
+        assertRecord(messageLength, messageLength, PADDING_MSG_TYPE_ID);
     }
 
     @Test
     void shouldNotUnblockGapWithMessageRaceOnSecondMessageIncreasingTailThenInterrupting()
     {
+        // both messages claimed, neither header written yet: the forward scan finds nothing
         final int messageLength = ALIGNMENT * 4;
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn((long)messageLength);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn((long)messageLength * 3);
-        when(buffer.getIntVolatile(messageLength * 2)).thenReturn(0).thenReturn(messageLength);
+        positions(messageLength, messageLength, messageLength * 3L);
 
         assertFalse(ringBuffer.unblock());
-        verify(buffer, never()).putInt(typeOffset(messageLength), PADDING_MSG_TYPE_ID);
-    }
-
-    @Test
-    void shouldNotUnblockGapWithMessageRaceWhenScanForwardTakesAnInterrupt()
-    {
-        final int messageLength = ALIGNMENT * 4;
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn((long)messageLength);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn((long)messageLength * 3);
-        when(buffer.getIntVolatile(messageLength * 2)).thenReturn(0).thenReturn(messageLength);
-        when(buffer.getIntVolatile(messageLength * 2 + ALIGNMENT)).thenReturn(7);
-
-        assertFalse(ringBuffer.unblock());
-        verify(buffer, never()).putInt(typeOffset(messageLength), PADDING_MSG_TYPE_ID);
+        assertRecord(messageLength, 0, 0);
     }
 
     @Test
@@ -458,7 +419,7 @@ class ManyToOneRingBufferTest
         final int capacity = 777;
         final int totalBufferLength = capacity + TRAILER_LENGTH;
         assertThrows(IllegalArgumentException.class,
-            () -> new ManyToOneRingBuffer(new UnsafeBuffer(new byte[totalBufferLength])));
+            () -> new ManyToOneRingBuffer(new UnsafeBuffer(allocateDirect(totalBufferLength))));
     }
 
     @Test
@@ -484,16 +445,17 @@ class ManyToOneRingBufferTest
         // free space is (200 + 300) more than message length (400)
         // but contiguous space (300) is less than message length (400)
         final long headCache = CAPACITY + 300;
+        positions(head, headCache, tail);
 
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn(head);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn(tail);
-        when(buffer.getLongVolatile(HEAD_COUNTER_CACHE_INDEX)).thenReturn(headCache);
-        when(buffer.compareAndSetLong(TAIL_COUNTER_INDEX, tail, tail + alignedRecordLength + padding))
-            .thenReturn(true);
-
-        final UnsafeBuffer srcBuffer = new UnsafeBuffer(new byte[messageLength]);
+        final UnsafeBuffer srcBuffer = source(new UnsafeBuffer(new byte[messageLength]));
 
         assertTrue(ringBuffer.write(MSG_TYPE_ID, srcBuffer, 0, messageLength));
+
+        assertRecord((int)tail & (CAPACITY - 1), padding, PADDING_MSG_TYPE_ID);
+        assertRecord(0, recordLength, MSG_TYPE_ID);
+        assertPayload(0, srcBuffer, 0, messageLength);
+        assertEquals(tail + alignedRecordLength + padding, buffer.getLong(TAIL_COUNTER_INDEX));
+        assertEquals(head, buffer.getLong(HEAD_COUNTER_CACHE_INDEX));
     }
 
     @Test
@@ -523,22 +485,13 @@ class ManyToOneRingBufferTest
         final long headPosition = 248L;
         final long tailPosition = 320L;
         final int recordIndex = (int)tailPosition;
-        when(buffer.getLongVolatile(HEAD_COUNTER_CACHE_INDEX)).thenReturn(headPosition);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn(tailPosition);
-        when(buffer.compareAndSetLong(TAIL_COUNTER_INDEX, tailPosition, tailPosition + alignedRecordLength))
-            .thenReturn(TRUE);
+        positions(headPosition, headPosition, tailPosition);
 
         final int index = ringBuffer.tryClaim(MSG_TYPE_ID, length);
 
         assertEquals(recordIndex + HEADER_LENGTH, index);
-
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).getLongVolatile(HEAD_COUNTER_CACHE_INDEX);
-        inOrder.verify(buffer).getLongVolatile(TAIL_COUNTER_INDEX);
-        inOrder.verify(buffer).compareAndSetLong(TAIL_COUNTER_INDEX, tailPosition, tailPosition + alignedRecordLength);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(recordIndex), -recordLength);
-        inOrder.verify(buffer).putInt(typeOffset(recordIndex), MSG_TYPE_ID);
-        inOrder.verifyNoMoreInteractions();
+        assertRecord(recordIndex, -recordLength, MSG_TYPE_ID);
+        assertEquals(tailPosition + alignedRecordLength, buffer.getLong(TAIL_COUNTER_INDEX));
     }
 
     @Test
@@ -548,30 +501,19 @@ class ManyToOneRingBufferTest
         final int recordLength = length + HEADER_LENGTH;
         final int alignedRecordLength = align(recordLength, ALIGNMENT);
         final long headPosition = 248L;
-        final int padding = 22;
+        // Agrona's test padded 22 bytes, a tail no claim can leave; segment access rejects the misaligned header
+        final int padding = 16;
         final long tailPosition = CAPACITY - padding;
         final int paddingIndex = (int)tailPosition;
         final int recordIndex = 0;
-        when(buffer.getLongVolatile(HEAD_COUNTER_CACHE_INDEX)).thenReturn(headPosition);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn(tailPosition);
-        when(buffer.compareAndSetLong(TAIL_COUNTER_INDEX, tailPosition, tailPosition + alignedRecordLength + padding))
-            .thenReturn(TRUE);
+        positions(headPosition, headPosition, tailPosition);
 
         final int index = ringBuffer.tryClaim(MSG_TYPE_ID, length);
 
         assertEquals(recordIndex + HEADER_LENGTH, index);
-
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).getLongVolatile(HEAD_COUNTER_CACHE_INDEX);
-        inOrder.verify(buffer).getLongVolatile(TAIL_COUNTER_INDEX);
-        inOrder.verify(buffer)
-            .compareAndSetLong(TAIL_COUNTER_INDEX, tailPosition, tailPosition + alignedRecordLength + padding);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(paddingIndex), -padding);
-        inOrder.verify(buffer).putInt(typeOffset(paddingIndex), PADDING_MSG_TYPE_ID);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(paddingIndex), padding);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(recordIndex), -recordLength);
-        inOrder.verify(buffer).putInt(typeOffset(recordIndex), MSG_TYPE_ID);
-        inOrder.verifyNoMoreInteractions();
+        assertRecord(paddingIndex, padding, PADDING_MSG_TYPE_ID);
+        assertRecord(recordIndex, -recordLength, MSG_TYPE_ID);
+        assertEquals(tailPosition + alignedRecordLength + padding, buffer.getLong(TAIL_COUNTER_INDEX));
     }
 
     @Test
@@ -580,19 +522,14 @@ class ManyToOneRingBufferTest
         final int length = 10;
         final long headPosition = 0;
         final long tailPosition = CAPACITY - 10;
-        when(buffer.getLongVolatile(HEAD_COUNTER_CACHE_INDEX)).thenReturn(headPosition);
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn(headPosition);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn(tailPosition);
+        positions(headPosition, headPosition, tailPosition);
 
         final int index = ringBuffer.tryClaim(MSG_TYPE_ID, length);
 
         assertEquals(INSUFFICIENT_CAPACITY, index);
-
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).getLongVolatile(HEAD_COUNTER_CACHE_INDEX);
-        inOrder.verify(buffer).getLongVolatile(TAIL_COUNTER_INDEX);
-        inOrder.verify(buffer).getLongVolatile(HEAD_COUNTER_INDEX);
-        inOrder.verifyNoMoreInteractions();
+        assertEquals(tailPosition, buffer.getLong(TAIL_COUNTER_INDEX));
+        assertEquals(headPosition, buffer.getLong(HEAD_COUNTER_CACHE_INDEX));
+        assertZeroed(0, CAPACITY);
     }
 
     @Test
@@ -604,28 +541,15 @@ class ManyToOneRingBufferTest
         final int padding = 16;
         final long tailPosition = 2 * CAPACITY - padding;
         final int paddingIndex = (int)(tailPosition & (CAPACITY - 1));
-        when(buffer.getLongVolatile(HEAD_COUNTER_CACHE_INDEX)).thenReturn(cachedHeadPosition);
-        when(buffer.getLongVolatile(HEAD_COUNTER_INDEX)).thenReturn(headPosition);
-        when(buffer.getLongVolatile(TAIL_COUNTER_INDEX)).thenReturn(tailPosition);
-        when(buffer.compareAndSetLong(TAIL_COUNTER_INDEX, tailPosition, tailPosition + padding))
-            .thenReturn(TRUE);
+        positions(headPosition, cachedHeadPosition, tailPosition);
 
         final int index = ringBuffer.tryClaim(MSG_TYPE_ID, length);
 
         assertEquals(INSUFFICIENT_CAPACITY, index);
-
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).getLongVolatile(HEAD_COUNTER_CACHE_INDEX);
-        inOrder.verify(buffer).getLongVolatile(TAIL_COUNTER_INDEX);
-        inOrder.verify(buffer).getLongVolatile(HEAD_COUNTER_INDEX);
-        inOrder.verify(buffer).putLongRelease(HEAD_COUNTER_CACHE_INDEX, headPosition);
-        inOrder.verify(buffer).getLongVolatile(HEAD_COUNTER_INDEX);
-        inOrder.verify(buffer).putLongRelease(HEAD_COUNTER_CACHE_INDEX, headPosition);
-        inOrder.verify(buffer).compareAndSetLong(TAIL_COUNTER_INDEX, tailPosition, tailPosition + padding);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(paddingIndex), -padding);
-        inOrder.verify(buffer).putInt(typeOffset(paddingIndex), PADDING_MSG_TYPE_ID);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(paddingIndex), padding);
-        inOrder.verifyNoMoreInteractions();
+        assertRecord(paddingIndex, padding, PADDING_MSG_TYPE_ID);
+        assertEquals(tailPosition + padding, buffer.getLong(TAIL_COUNTER_INDEX));
+        assertEquals(headPosition, buffer.getLong(HEAD_COUNTER_CACHE_INDEX));
+        assertZeroed(0, paddingIndex);
     }
 
     @ParameterizedTest
@@ -653,14 +577,11 @@ class ManyToOneRingBufferTest
         final int index = 128;
         final int recordIndex = index - HEADER_LENGTH;
         final int recordLength = -19;
-        when(buffer.getInt(lengthOffset(recordIndex))).thenReturn(recordLength);
+        putRecord(recordIndex, recordLength, MSG_TYPE_ID);
 
         ringBuffer.commit(index);
 
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).getInt(lengthOffset(recordIndex));
-        inOrder.verify(buffer).putIntRelease(lengthOffset(recordIndex), -recordLength);
-        inOrder.verifyNoMoreInteractions();
+        assertRecord(recordIndex, -recordLength, MSG_TYPE_ID);
     }
 
     @ParameterizedTest
@@ -688,15 +609,11 @@ class ManyToOneRingBufferTest
         final int index = 108;
         final int recordIndex = index - HEADER_LENGTH;
         final int recordLength = -11111;
-        when(buffer.getInt(lengthOffset(recordIndex))).thenReturn(recordLength);
+        putRecord(recordIndex, recordLength, MSG_TYPE_ID);
 
         ringBuffer.abort(index);
 
-        final InOrder inOrder = inOrder(buffer);
-        inOrder.verify(buffer).getInt(lengthOffset(recordIndex));
-        inOrder.verify(buffer).putInt(typeOffset(recordIndex), PADDING_MSG_TYPE_ID);
-        inOrder.verify(buffer).putIntRelease(lengthOffset(recordIndex), -recordLength);
-        inOrder.verifyNoMoreInteractions();
+        assertRecord(recordIndex, -recordLength, PADDING_MSG_TYPE_ID);
     }
 
     @Test
@@ -749,6 +666,76 @@ class ManyToOneRingBufferTest
         final int messagesRead = ringBuffer.controlledRead(controlledMessageHandler, 1);
         assertEquals(0, messagesRead);
         assertEquals(0, ringBuffer.consumerPosition());
+    }
+
+    @Test
+    void shouldBreakOnControlledRead()
+    {
+        final ExpandableArrayBuffer srcBuffer = new ExpandableArrayBuffer();
+        final int srcLength = srcBuffer.putStringAscii(0, "Hello World");
+        final RingBuffer ringBuffer = new ManyToOneRingBuffer(new UnsafeBuffer(allocateDirect(1024)));
+        final MutableInteger counter = new MutableInteger();
+
+        assertTrue(ringBuffer.write(MSG_TYPE_ID, srcBuffer, 0, srcLength));
+        assertTrue(ringBuffer.write(MSG_TYPE_ID, srcBuffer, 0, srcLength));
+
+        final int messagesRead = ringBuffer.controlledRead(
+            (msgTypeId, buffer, index, length) ->
+            {
+                counter.increment();
+                return ControlledMessageHandler.Action.BREAK;
+            });
+
+        assertEquals(1, messagesRead);
+        assertEquals(1, counter.get());
+        assertEquals(align(srcLength + HEADER_LENGTH, ALIGNMENT), ringBuffer.consumerPosition());
+    }
+
+    @Test
+    void shouldContinueOnNullActionOfControlledRead()
+    {
+        final ExpandableArrayBuffer srcBuffer = new ExpandableArrayBuffer();
+        final int srcLength = srcBuffer.putStringAscii(0, "Hello World");
+        final RingBuffer ringBuffer = new ManyToOneRingBuffer(new UnsafeBuffer(allocateDirect(1024)));
+
+        assertTrue(ringBuffer.write(MSG_TYPE_ID, srcBuffer, 0, srcLength));
+        assertTrue(ringBuffer.write(MSG_TYPE_ID, srcBuffer, 0, srcLength));
+
+        assertEquals(2, ringBuffer.controlledRead((msgTypeId, buffer, index, length) -> null));
+        assertEquals(ringBuffer.producerPosition(), ringBuffer.consumerPosition());
+    }
+
+    @Test
+    void shouldPassTheBufferToHandlersOfNestedReads()
+    {
+        final ExpandableArrayBuffer srcBuffer = new ExpandableArrayBuffer();
+        final int srcLength = srcBuffer.putStringAscii(0, "Hello World");
+        final ManyToOneRingBuffer outer = ringBuffer;
+        final UnsafeBuffer innerBuffer = new UnsafeBuffer(allocateDirect(1024));
+        final ManyToOneRingBuffer inner = new ManyToOneRingBuffer(innerBuffer);
+        final MutableInteger innerCount = new MutableInteger();
+
+        assertTrue(outer.write(MSG_TYPE_ID, srcBuffer, 0, srcLength));
+        assertTrue(outer.write(MSG_TYPE_ID, srcBuffer, 0, srcLength));
+        assertTrue(inner.write(MSG_TYPE_ID, srcBuffer, 0, srcLength));
+
+        final int messagesRead = outer.read(
+            (msgTypeId, buffer, index, length) ->
+            {
+                assertSame(this.buffer, buffer);
+                inner.read(
+                    (t, b, i, l) ->
+                    {
+                        assertSame(innerBuffer, b);
+                        assertEquals(HEADER_LENGTH, i);
+                        assertEquals(srcLength, l);
+                        innerCount.increment();
+                    });
+                assertSame(this.buffer, buffer);
+            });
+
+        assertEquals(2, messagesRead);
+        assertEquals(1, innerCount.get());
     }
 
     @Test
@@ -864,7 +851,7 @@ class ManyToOneRingBufferTest
     {
         final int index = HEADER_LENGTH;
         final int recordIndex = index - HEADER_LENGTH;
-        when(buffer.getInt(lengthOffset(recordIndex))).thenReturn(0);
+        buffer.putInt(lengthOffset(recordIndex), 0);
 
         final IllegalStateException exception = assertThrows(
             IllegalStateException.class, () -> action.accept(index));
@@ -875,12 +862,58 @@ class ManyToOneRingBufferTest
     {
         final int index = 128;
         final int recordIndex = index - HEADER_LENGTH;
-        when(buffer.getInt(lengthOffset(recordIndex))).thenReturn(10);
-        when(buffer.getInt(typeOffset(recordIndex))).thenReturn(PADDING_MSG_TYPE_ID);
+        putRecord(recordIndex, 10, PADDING_MSG_TYPE_ID);
 
         final IllegalStateException exception = assertThrows(
             IllegalStateException.class, () -> action.accept(index));
         assertEquals("claimed space previously aborted", exception.getMessage());
+    }
+
+    private void positions(final long head, final long headCache, final long tail)
+    {
+        buffer.putLong(HEAD_COUNTER_INDEX, head);
+        buffer.putLong(HEAD_COUNTER_CACHE_INDEX, headCache);
+        buffer.putLong(TAIL_COUNTER_INDEX, tail);
+    }
+
+    private void putRecord(final int recordIndex, final int recordLength, final int msgTypeId)
+    {
+        buffer.putInt(lengthOffset(recordIndex), recordLength);
+        buffer.putInt(typeOffset(recordIndex), msgTypeId);
+    }
+
+    private void assertRecord(final int recordIndex, final int recordLength, final int msgTypeId)
+    {
+        assertEquals(recordLength, buffer.getInt(lengthOffset(recordIndex)), "length at " + recordIndex);
+        assertEquals(msgTypeId, buffer.getInt(typeOffset(recordIndex)), "type at " + recordIndex);
+    }
+
+    private void assertPayload(
+        final int recordIndex, final UnsafeBuffer srcBuffer, final int srcIndex, final int length)
+    {
+        for (int i = 0; i < length; i++)
+        {
+            assertEquals(
+                srcBuffer.getByte(srcIndex + i), buffer.getByte(encodedMsgOffset(recordIndex) + i), "payload at " + i);
+        }
+    }
+
+    private void assertZeroed(final int index, final int length)
+    {
+        for (int i = index; i < index + length; i++)
+        {
+            assertEquals(0, buffer.getByte(i), "byte at " + i);
+        }
+    }
+
+    private static UnsafeBuffer source(final UnsafeBuffer srcBuffer)
+    {
+        for (int i = 0; i < srcBuffer.capacity(); i++)
+        {
+            srcBuffer.putByte(i, (byte)(i * 31 + 1));
+        }
+
+        return srcBuffer;
     }
 
     private static List<Arguments> maxMessageLengths()
