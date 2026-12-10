@@ -365,6 +365,9 @@ project(':agrona') {
     apply plugin: 'net.bytebuddy.byte-buddy-gradle-plugin'
 
     dependencies {
+        // ManyToOneRingBuffer is an adapter over Mino's ring buffer, resolved by Mino's composite build.
+        implementation 'io.github.chonghan:mino'
+
         testImplementation files("${layout.buildDirectory.get()}/classes/java/generated")
         testImplementation platform(libs.junit.bom)
         testImplementation "org.junit.jupiter:junit-jupiter-params"
