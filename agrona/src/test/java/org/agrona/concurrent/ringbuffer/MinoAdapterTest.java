@@ -95,7 +95,8 @@ class MinoAdapterTest
 
         final MutableInteger sum = new MutableInteger();
         assertEquals(2, consumer.newReader(
-            (msgTypeId, segment, offset, length) -> sum.addAndGet(msgTypeId + (int)segment.get(JAVA_LONG, offset)))
+            (msgTypeId, reader, offset, length) ->
+                sum.addAndGet(msgTypeId + (int)reader.segment().get(JAVA_LONG, offset)))
             .read());
         assertEquals(MSG_TYPE_ID + MSG_TYPE_ID + 1 + 84, sum.get());
         assertEquals(producer.producerPosition(), consumer.consumerPosition());

@@ -294,7 +294,8 @@ public final class ManyToOneRingBuffer implements RingBuffer
     }
 
     /**
-     * Passes the messages of a read to a {@link MessageHandler} with the {@link AtomicBuffer}, at the same indexes.
+     * Passes the messages of a read to a {@link MessageHandler} with the {@link AtomicBuffer}, at the same indexes: the
+     * reader's segment unused.
      * One a ring buffer, as reads do not overlap.
      */
     private static final class ReadBridge implements SegmentMessageHandler
@@ -307,7 +308,7 @@ public final class ManyToOneRingBuffer implements RingBuffer
             this.buffer = buffer;
         }
 
-        public void onMessage(final int msgTypeId, final MemorySegment segment, final long offset, final int length)
+        public void onMessage(final int msgTypeId, final RingBufferReader reader, final long offset, final int length)
         {
             handler.onMessage(msgTypeId, buffer, (int)offset, length);
         }
@@ -328,7 +329,7 @@ public final class ManyToOneRingBuffer implements RingBuffer
             this.buffer = buffer;
         }
 
-        public Action onMessage(final int msgTypeId, final MemorySegment segment, final long offset, final int length)
+        public Action onMessage(final int msgTypeId, final RingBufferReader reader, final long offset, final int length)
         {
             final ControlledMessageHandler.Action action = handler.onMessage(msgTypeId, buffer, (int)offset, length);
             if (ControlledMessageHandler.Action.ABORT == action)
