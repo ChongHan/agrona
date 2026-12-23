@@ -18,6 +18,7 @@ package org.agrona.concurrent.ringbuffer;
 import io.github.chonghan.mino.ringbuffer.ManyToOneSegmentRingBuffer;
 import io.github.chonghan.mino.ringbuffer.SegmentRingBuffer;
 import org.agrona.collections.MutableInteger;
+import org.agrona.concurrent.ControlledMessageHandler;
 import org.agrona.concurrent.UnsafeBuffer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -117,5 +118,43 @@ class MinoAdapterTest
             (msgTypeId, buffer, index, length) -> sum.addAndGet(msgTypeId + (int)buffer.getLong(index))));
         assertEquals(MSG_TYPE_ID + MSG_TYPE_ID + 1 + 84, sum.get());
         assertEquals(producer.producerPosition(), consumer.consumerPosition());
+    }
+
+    @Test
+    void shouldGiveBackTheSpaceAtEachCommit()
+    {
+        final ManyToOneRingBuffer ringBuffer = new ManyToOneRingBuffer(new UnsafeBuffer(memory.address(), TOTAL_LENGTH));
+        final UnsafeBuffer src = new UnsafeBuffer(new byte[120]);
+        int written = 0;
+        while (ringBuffer.write(MSG_TYPE_ID, src, 0, 120))
+        {
+            ++written;
+        }
+        assertEquals(CAPACITY / 128, written);
+
+        final MutableInteger seen = new MutableInteger();
+        assertEquals(3, ringBuffer.controlledRead(
+            (msgTypeId, buffer, index, length) ->
+            {
+                assertEquals(seen.get() * 128L, ringBuffer.consumerPosition());
+                assertEquals(seen.get() > 0, ringBuffer.write(MSG_TYPE_ID, src, 0, 120));
+                return seen.incrementAndGet() == 4 ?
+                    ControlledMessageHandler.Action.ABORT : ControlledMessageHandler.Action.COMMIT;
+            }));
+        assertEquals(3 * 128L, ringBuffer.consumerPosition());
+    }
+
+    @Test
+    void shouldNotReleaseAnAbortedClaimWithALimitOfZeroOrLess()
+    {
+        final ManyToOneRingBuffer ringBuffer = new ManyToOneRingBuffer(new UnsafeBuffer(memory.address(), TOTAL_LENGTH));
+        ringBuffer.abort(ringBuffer.tryClaim(MSG_TYPE_ID, 8));
+        assertTrue(ringBuffer.write(MSG_TYPE_ID, new UnsafeBuffer(new byte[8]), 0, 8));
+        for (final int limit : new int[]{ 0, -1 })
+        {
+            assertEquals(0, ringBuffer.controlledRead(
+                (msgTypeId, buffer, index, length) -> ControlledMessageHandler.Action.CONTINUE, limit));
+            assertEquals(0, ringBuffer.consumerPosition());
+        }
     }
 }

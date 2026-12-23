@@ -179,7 +179,7 @@ public final class ManyToOneRingBuffer implements RingBuffer
                 final long previous = consumed;
                 consumed = message; // also if the handler throws
                 final ControlledMessageHandler.Action action =
-                    handler.onMessage(reader.typeId(message), buffer, (int)message, reader.length(message));
+                    handler.onMessage(reader.msgTypeId(message), buffer, (int)message, reader.length(message));
 
                 if (ControlledMessageHandler.Action.ABORT == action)
                 {
@@ -198,7 +198,7 @@ public final class ManyToOneRingBuffer implements RingBuffer
                 if (ControlledMessageHandler.Action.COMMIT == action)
                 {
                     consumed = RingBufferReader.NONE;
-                    reader.release(message);
+                    reader.releaseThrough(message);
                 }
                 message = next;
             }
@@ -207,7 +207,7 @@ public final class ManyToOneRingBuffer implements RingBuffer
         {
             if (RingBufferReader.NONE != consumed)
             {
-                reader.release(consumed);
+                reader.releaseThrough(consumed);
             }
         }
 
