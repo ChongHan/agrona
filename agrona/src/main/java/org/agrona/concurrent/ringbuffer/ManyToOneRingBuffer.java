@@ -15,7 +15,6 @@
  */
 package org.agrona.concurrent.ringbuffer;
 
-import io.github.chonghan.mino.ringbuffer.ControlledSegmentMessageHandler;
 import io.github.chonghan.mino.ringbuffer.ManyToOneSegmentRingBuffer;
 import io.github.chonghan.mino.ringbuffer.RingBufferReader;
 import io.github.chonghan.mino.ringbuffer.RingBufferWriter;
@@ -36,8 +35,9 @@ import static org.agrona.concurrent.ringbuffer.RingBufferDescriptor.checkCapacit
  * This is the {@link RingBuffer} API over a {@link ManyToOneSegmentRingBuffer}, which accesses the memory through a
  * {@link MemorySegment} over the {@link AtomicBuffer} it is given; the buffer is only what {@link #buffer()} returns
  * and what handlers are passed, at the same indexes. Writes go through the Mino ring buffer's writer, and reads through
- * one reader of each kind, bound to a bridge that passes the messages to the handler of the read in progress. The memory must be off-heap: a segment over a {@code byte[]}
- * cannot be accessed atomically, as its elements are not guaranteed 8-byte alignment.
+ * one reader, bound to a bridge that passes the messages to the handler of the read in progress; a controlled read is a
+ * loop over that reader's offsets, in which the handler's action says what is released. The memory must be off-heap: a
+ * segment over a {@code byte[]} cannot be accessed atomically, as its elements are not guaranteed 8-byte alignment.
  */
 public final class ManyToOneRingBuffer implements RingBuffer
 {
@@ -51,8 +51,6 @@ public final class ManyToOneRingBuffer implements RingBuffer
     private final RingBufferWriter writer;
     private final ReadBridge readBridge;
     private final RingBufferReader reader;
-    private final ControlledReadBridge controlledReadBridge;
-    private final RingBufferReader controlledReader;
 
     /**
      * Construct a new {@link RingBuffer} based on an underlying {@link AtomicBuffer}.
@@ -81,8 +79,6 @@ public final class ManyToOneRingBuffer implements RingBuffer
         writer = ringBuffer.writer();
         readBridge = new ReadBridge(buffer);
         reader = ringBuffer.newReader(readBridge);
-        controlledReadBridge = new ControlledReadBridge(buffer);
-        controlledReader = ringBuffer.newControlledReader(controlledReadBridge);
     }
 
     /**
@@ -173,17 +169,49 @@ public final class ManyToOneRingBuffer implements RingBuffer
     @Override
     public int controlledRead(final ControlledMessageHandler handler, final int messageCountLimit)
     {
-        final ControlledReadBridge bridge = controlledReadBridge;
-        final ControlledMessageHandler previous = bridge.handler;
-        bridge.handler = handler;
+        int messagesRead = 0;
+        long consumed = RingBufferReader.NONE;
+        long message = messageCountLimit > 0 ? reader.first() : RingBufferReader.NONE;
         try
         {
-            return controlledReader.read(messageCountLimit);
+            while (RingBufferReader.NONE != message && messagesRead < messageCountLimit)
+            {
+                final long previous = consumed;
+                consumed = message; // also if the handler throws
+                final ControlledMessageHandler.Action action =
+                    handler.onMessage(reader.typeId(message), buffer, (int)message, reader.length(message));
+
+                if (ControlledMessageHandler.Action.ABORT == action)
+                {
+                    consumed = previous;
+                    break;
+                }
+
+                ++messagesRead;
+
+                if (ControlledMessageHandler.Action.BREAK == action)
+                {
+                    break;
+                }
+
+                final long next = reader.next(message);
+                if (ControlledMessageHandler.Action.COMMIT == action)
+                {
+                    consumed = RingBufferReader.NONE;
+                    reader.release(message);
+                }
+                message = next;
+            }
         }
         finally
         {
-            bridge.handler = previous;
+            if (RingBufferReader.NONE != consumed)
+            {
+                reader.release(consumed);
+            }
         }
+
+        return messagesRead;
     }
 
     /**
@@ -311,41 +339,6 @@ public final class ManyToOneRingBuffer implements RingBuffer
         public void onMessage(final int msgTypeId, final RingBufferReader reader, final long offset, final int length)
         {
             handler.onMessage(msgTypeId, buffer, (int)offset, length);
-        }
-    }
-
-    /**
-     * Passes the messages of a controlled read to a {@link ControlledMessageHandler} with the {@link AtomicBuffer}, at
-     * the same indexes, and returns its action, a {@code null} one as {@code CONTINUE}. One a ring buffer, as reads do
-     * not overlap.
-     */
-    private static final class ControlledReadBridge implements ControlledSegmentMessageHandler
-    {
-        private final AtomicBuffer buffer;
-        ControlledMessageHandler handler;
-
-        ControlledReadBridge(final AtomicBuffer buffer)
-        {
-            this.buffer = buffer;
-        }
-
-        public Action onMessage(final int msgTypeId, final RingBufferReader reader, final long offset, final int length)
-        {
-            final ControlledMessageHandler.Action action = handler.onMessage(msgTypeId, buffer, (int)offset, length);
-            if (ControlledMessageHandler.Action.ABORT == action)
-            {
-                return Action.ABORT;
-            }
-            if (ControlledMessageHandler.Action.BREAK == action)
-            {
-                return Action.BREAK;
-            }
-            if (ControlledMessageHandler.Action.COMMIT == action)
-            {
-                return Action.COMMIT;
-            }
-
-            return Action.CONTINUE;
         }
     }
 }
