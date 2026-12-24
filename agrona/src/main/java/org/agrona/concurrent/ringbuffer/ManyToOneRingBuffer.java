@@ -15,7 +15,8 @@
  */
 package org.agrona.concurrent.ringbuffer;
 
-import io.github.chonghan.mino.ringbuffer.ManyToOneSegmentRingBuffer;
+import io.github.chonghan.mino.ringbuffer.CleanedBy;
+import io.github.chonghan.mino.ringbuffer.MultiProducerRingBuffer;
 import io.github.chonghan.mino.ringbuffer.RingBufferReader;
 import io.github.chonghan.mino.ringbuffer.RingBufferWriter;
 import io.github.chonghan.mino.ringbuffer.SegmentMessageHandler;
@@ -32,7 +33,7 @@ import static org.agrona.concurrent.ringbuffer.RingBufferDescriptor.checkCapacit
 /**
  * A ring-buffer that supports the exchange of messages from many producers to a single consumer.
  * <p>
- * This is the {@link RingBuffer} API over a {@link ManyToOneSegmentRingBuffer}, which accesses the memory through a
+ * This is the {@link RingBuffer} API over a {@link MultiProducerRingBuffer}, which accesses the memory through a
  * {@link MemorySegment} over the {@link AtomicBuffer} it is given; the buffer is only what {@link #buffer()} returns
  * and what handlers are passed, at the same indexes. Writes go through the Mino ring buffer's writer, and reads through
  * one reader, bound to a bridge that passes the messages to the handler of the read in progress; a controlled read is a
@@ -44,10 +45,10 @@ public final class ManyToOneRingBuffer implements RingBuffer
     /**
      * Minimal required capacity of the ring buffer excluding {@link RingBufferDescriptor#TRAILER_LENGTH}.
      */
-    public static final int MIN_CAPACITY = ManyToOneSegmentRingBuffer.MIN_CAPACITY;
+    public static final int MIN_CAPACITY = MultiProducerRingBuffer.MIN_CAPACITY;
 
     private final AtomicBuffer buffer;
-    private final ManyToOneSegmentRingBuffer ringBuffer;
+    private final MultiProducerRingBuffer ringBuffer;
     private final RingBufferWriter writer;
     private final ReadBridge readBridge;
     private final RingBufferReader reader;
@@ -75,10 +76,10 @@ public final class ManyToOneRingBuffer implements RingBuffer
         buffer.verifyAlignment();
 
         this.buffer = buffer;
-        ringBuffer = new ManyToOneSegmentRingBuffer(segmentOf(buffer));
+        ringBuffer = new MultiProducerRingBuffer(segmentOf(buffer), 1);
         writer = ringBuffer.writer();
         readBridge = new ReadBridge(buffer);
-        reader = ringBuffer.newReader(readBridge);
+        reader = ringBuffer.newReader(0, CleanedBy.READER, readBridge);
     }
 
     /**
@@ -292,7 +293,7 @@ public final class ManyToOneRingBuffer implements RingBuffer
     @Override
     public boolean unblock()
     {
-        return ringBuffer.unblock();
+        return ringBuffer.unblock(0);
     }
 
     /**

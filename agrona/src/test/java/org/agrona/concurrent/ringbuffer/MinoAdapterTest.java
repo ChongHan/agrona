@@ -15,8 +15,8 @@
  */
 package org.agrona.concurrent.ringbuffer;
 
-import io.github.chonghan.mino.ringbuffer.ManyToOneSegmentRingBuffer;
-import io.github.chonghan.mino.ringbuffer.SegmentRingBuffer;
+import io.github.chonghan.mino.ringbuffer.CleanedBy;
+import io.github.chonghan.mino.ringbuffer.MultiProducerRingBuffer;
 import org.agrona.collections.MutableInteger;
 import org.agrona.concurrent.ControlledMessageHandler;
 import org.agrona.concurrent.UnsafeBuffer;
@@ -55,9 +55,9 @@ class MinoAdapterTest
     {
         assertTrue(
             Arrays.stream(ManyToOneRingBuffer.class.getDeclaredFields())
-                .anyMatch((field) -> field.getType() == ManyToOneSegmentRingBuffer.class),
-            "ManyToOneRingBuffer does not delegate to Mino's ManyToOneSegmentRingBuffer");
-        assertEquals(ManyToOneSegmentRingBuffer.MIN_CAPACITY, ManyToOneRingBuffer.MIN_CAPACITY);
+                .anyMatch((field) -> field.getType() == MultiProducerRingBuffer.class),
+            "ManyToOneRingBuffer does not delegate to Mino's MultiProducerRingBuffer");
+        assertEquals(MultiProducerRingBuffer.MIN_CAPACITY, ManyToOneRingBuffer.MIN_CAPACITY);
     }
 
     @Test
@@ -79,15 +79,15 @@ class MinoAdapterTest
             io.github.chonghan.mino.ringbuffer.RecordDescriptor.HEADER_LENGTH);
         assertEquals(RecordDescriptor.ALIGNMENT,
             io.github.chonghan.mino.ringbuffer.RecordDescriptor.ALIGNMENT);
-        assertEquals(RingBuffer.PADDING_MSG_TYPE_ID, SegmentRingBuffer.PADDING_MSG_TYPE_ID);
-        assertEquals(RingBuffer.INSUFFICIENT_CAPACITY, SegmentRingBuffer.INSUFFICIENT_CAPACITY);
+        assertEquals(RingBuffer.PADDING_MSG_TYPE_ID, MultiProducerRingBuffer.PADDING_MSG_TYPE_ID);
+        assertEquals(RingBuffer.INSUFFICIENT_CAPACITY, MultiProducerRingBuffer.INSUFFICIENT_CAPACITY);
     }
 
     @Test
     void shouldReadMessagesOfAgronaProducer()
     {
         final OneToOneRingBuffer producer = new OneToOneRingBuffer(new UnsafeBuffer(memory.address(), TOTAL_LENGTH));
-        final ManyToOneSegmentRingBuffer consumer = new ManyToOneSegmentRingBuffer(memory);
+        final MultiProducerRingBuffer consumer = new MultiProducerRingBuffer(memory, 1);
         final UnsafeBuffer src = new UnsafeBuffer(new byte[8]);
         src.putLong(0, 42);
 
@@ -96,7 +96,7 @@ class MinoAdapterTest
 
         final MutableInteger sum = new MutableInteger();
         assertEquals(2, consumer.newReader(
-            (msgTypeId, reader, offset, length) ->
+            0, CleanedBy.READER, (msgTypeId, reader, offset, length) ->
                 sum.addAndGet(msgTypeId + (int)reader.segment().get(JAVA_LONG, offset)))
             .read());
         assertEquals(MSG_TYPE_ID + MSG_TYPE_ID + 1 + 84, sum.get());
@@ -106,7 +106,7 @@ class MinoAdapterTest
     @Test
     void shouldWriteMessagesForAgronaConsumer()
     {
-        final ManyToOneSegmentRingBuffer producer = new ManyToOneSegmentRingBuffer(memory);
+        final MultiProducerRingBuffer producer = new MultiProducerRingBuffer(memory, 1);
         final OneToOneRingBuffer consumer = new OneToOneRingBuffer(new UnsafeBuffer(memory.address(), TOTAL_LENGTH));
         final MemorySegment src = MemorySegment.ofArray(new long[]{ 42 });
 
