@@ -65,7 +65,7 @@ class ManyToOneRingBufferTest
     private final ManyToOneRingBuffer ringBuffer = new ManyToOneRingBuffer(buffer);
 
     @ParameterizedTest
-    @ValueSource(ints = { 2, 4 })
+    @ValueSource(ints = { 2, 4, 8 })
     void shouldThrowExceptionIfCapacityIsBelowMinCapacity(final int capacity)
     {
         final UnsafeBuffer buffer = new UnsafeBuffer(allocateDirect(TRAILER_LENGTH + capacity));
@@ -537,7 +537,8 @@ class ManyToOneRingBufferTest
     {
         final int length = 10;
         final long cachedHeadPosition = 0;
-        final long headPosition = CAPACITY + 8;
+        // 8 bytes more than in Agrona's test, as a claim in Mino leaves 8 free
+        final long headPosition = CAPACITY + 16;
         final int padding = 16;
         final long tailPosition = 2 * CAPACITY - padding;
         final int paddingIndex = (int)(tailPosition & (CAPACITY - 1));
@@ -818,27 +819,32 @@ class ManyToOneRingBufferTest
         assertEquals(0, ringBuffer.read((msgTypeId, buffer, index, length) -> fail()));
     }
 
+    // Agrona's test in twice Mino's least capacity: the empty messages first are to bring the tail to the last 8 bytes
     @Test
     void shouldWriteMessageAfterInsertedPaddingIsConsumedThusMakeEnoughContiguousSpace()
     {
         final int msgType = 42;
-        final UnsafeBuffer srcBuffer = new UnsafeBuffer(new byte[MIN_CAPACITY]);
+        final UnsafeBuffer srcBuffer = new UnsafeBuffer(new byte[SIZE_OF_LONG]);
         final ManyToOneRingBuffer ringBuffer =
             new ManyToOneRingBuffer(new UnsafeBuffer(allocateDirect(MIN_CAPACITY * 2 + TRAILER_LENGTH)));
 
         assertTrue(ringBuffer.write(msgType, srcBuffer, 0, 0));
+        assertTrue(ringBuffer.write(msgType, srcBuffer, 0, 0));
+        assertTrue(ringBuffer.write(msgType, srcBuffer, 0, 0));
 
         srcBuffer.putLong(0, Long.MAX_VALUE);
-        assertFalse(ringBuffer.write(msgType, srcBuffer, 0, MIN_CAPACITY)); // not enough space in the buffer
+        assertFalse(ringBuffer.write(msgType, srcBuffer, 0, SIZE_OF_LONG)); // not enough space in the buffer
 
-        // consume the message and move head
-        assertEquals(1, ringBuffer.read((msgTypeId, buffer, index, length) -> assertEquals(0, length)));
+        // consume two messages and move head
+        assertEquals(2, ringBuffer.read((msgTypeId, buffer, index, length) -> assertEquals(0, length), 2));
 
         // not enough contiguous space --> insert padding
         assertFalse(ringBuffer.write(msgType, srcBuffer, 0, SIZE_OF_LONG));
+        assertEquals(MIN_CAPACITY * 2, ringBuffer.producerPosition());
 
-        // consume the padding and move head
-        assertEquals(0, ringBuffer.read((msgTypeId, buffer, index, length) -> fail()));
+        // consume the last message and the padding and move head
+        assertEquals(1, ringBuffer.read((msgTypeId, buffer, index, length) -> assertEquals(0, length)));
+        assertEquals(MIN_CAPACITY * 2, ringBuffer.consumerPosition());
 
         assertTrue(ringBuffer.write(msgType, srcBuffer, 0, SIZE_OF_LONG)); // message fits
 
@@ -921,7 +927,7 @@ class ManyToOneRingBufferTest
         return Arrays.asList(
             Arguments.arguments(MIN_CAPACITY, 0),
             Arguments.arguments(MIN_CAPACITY * 2, HEADER_LENGTH),
-            Arguments.arguments(MIN_CAPACITY * MIN_CAPACITY, 8),
+            Arguments.arguments(MIN_CAPACITY * 4, 8),
             Arguments.arguments(1024, 128)
         );
     }

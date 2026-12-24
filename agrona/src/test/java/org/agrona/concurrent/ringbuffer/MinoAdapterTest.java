@@ -130,7 +130,7 @@ class MinoAdapterTest
         {
             ++written;
         }
-        assertEquals(CAPACITY / 128, written);
+        assertEquals(CAPACITY / 128 - 1, written); // 8 bytes are left free
 
         final MutableInteger seen = new MutableInteger();
         assertEquals(3, ringBuffer.controlledRead(
