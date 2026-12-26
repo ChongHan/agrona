@@ -87,7 +87,7 @@ class MinoAdapterTest
     void shouldReadMessagesOfAgronaProducer()
     {
         final OneToOneRingBuffer producer = new OneToOneRingBuffer(new UnsafeBuffer(memory.address(), TOTAL_LENGTH));
-        final MultiProducerRingBuffer consumer = new MultiProducerRingBuffer(memory, 1);
+        final MultiProducerRingBuffer consumer = new MultiProducerRingBuffer(memory);
         final UnsafeBuffer src = new UnsafeBuffer(new byte[8]);
         src.putLong(0, 42);
 
@@ -106,7 +106,7 @@ class MinoAdapterTest
     @Test
     void shouldWriteMessagesForAgronaConsumer()
     {
-        final MultiProducerRingBuffer producer = new MultiProducerRingBuffer(memory, 1);
+        final MultiProducerRingBuffer producer = new MultiProducerRingBuffer(memory);
         final OneToOneRingBuffer consumer = new OneToOneRingBuffer(new UnsafeBuffer(memory.address(), TOTAL_LENGTH));
         final MemorySegment src = MemorySegment.ofArray(new long[]{ 42 });
 

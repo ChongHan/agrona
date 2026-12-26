@@ -76,7 +76,7 @@ public final class ManyToOneRingBuffer implements RingBuffer
         buffer.verifyAlignment();
 
         this.buffer = buffer;
-        ringBuffer = new MultiProducerRingBuffer(segmentOf(buffer), 1);
+        ringBuffer = new MultiProducerRingBuffer(segmentOf(buffer));
         writer = ringBuffer.writer();
         readBridge = new ReadBridge(buffer);
         reader = ringBuffer.newReader(0, CleanedBy.READER, readBridge);
