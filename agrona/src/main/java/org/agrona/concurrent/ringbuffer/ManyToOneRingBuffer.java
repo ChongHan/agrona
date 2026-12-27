@@ -28,6 +28,9 @@ import org.agrona.concurrent.MessageHandler;
 import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 
+import static org.agrona.concurrent.ringbuffer.RecordDescriptor.HEADER_LENGTH;
+import static org.agrona.concurrent.ringbuffer.RecordDescriptor.checkTypeId;
+import static org.agrona.concurrent.ringbuffer.RecordDescriptor.typeOffset;
 import static org.agrona.concurrent.ringbuffer.RingBufferDescriptor.checkCapacity;
 
 /**
@@ -37,8 +40,10 @@ import static org.agrona.concurrent.ringbuffer.RingBufferDescriptor.checkCapacit
  * {@link MemorySegment} over the {@link AtomicBuffer} it is given; the buffer is only what {@link #buffer()} returns
  * and what handlers are passed, at the same indexes. Writes go through the Mino ring buffer's writer, and reads through
  * one reader, bound to a bridge that passes the messages to the handler of the read in progress; a controlled read is a
- * loop over that reader's offsets, in which the handler's action says what is released. The memory must be off-heap: a
- * segment over a {@code byte[]} cannot be accessed atomically, as its elements are not guaranteed 8-byte alignment.
+ * loop over that reader's offsets, in which the handler's action says what is released. Mino has no message types: they
+ * are stored into the headers here, over what Mino has there for a message, and read from there. The memory must be
+ * off-heap: a segment over a {@code byte[]} cannot be accessed atomically, as its elements are not guaranteed 8-byte
+ * alignment.
  */
 public final class ManyToOneRingBuffer implements RingBuffer
 {
@@ -97,7 +102,24 @@ public final class ManyToOneRingBuffer implements RingBuffer
     @Override
     public boolean write(final int msgTypeId, final DirectBuffer srcBuffer, final int offset, final int length)
     {
-        return writer.write(msgTypeId, segmentOf(srcBuffer), offset, length);
+        final int index = tryClaim(msgTypeId, length);
+        if (index < 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            buffer.putBytes(index, srcBuffer, offset, length);
+        }
+        catch (final RuntimeException | Error ex)
+        {
+            abort(index);
+            throw ex;
+        }
+        commit(index);
+
+        return true;
     }
 
     /**
@@ -106,7 +128,15 @@ public final class ManyToOneRingBuffer implements RingBuffer
     @Override
     public int tryClaim(final int msgTypeId, final int length)
     {
-        return (int)writer.tryClaim(msgTypeId, length);
+        checkTypeId(msgTypeId);
+
+        final int index = (int)writer.tryClaim(length);
+        if (index > 0)
+        {
+            buffer.putInt(typeOffset(index - HEADER_LENGTH), msgTypeId); // no consumer looks at it before the commit
+        }
+
+        return index;
     }
 
     /**
@@ -180,7 +210,7 @@ public final class ManyToOneRingBuffer implements RingBuffer
                 final long previous = consumed;
                 consumed = message; // also if the handler throws
                 final ControlledMessageHandler.Action action =
-                    handler.onMessage(reader.msgTypeId(message), buffer, (int)message, reader.length(message));
+                    handler.onMessage(typeOf(buffer, message), buffer, (int)message, reader.length(message));
 
                 if (ControlledMessageHandler.Action.ABORT == action)
                 {
@@ -297,21 +327,15 @@ public final class ManyToOneRingBuffer implements RingBuffer
     }
 
     /**
-     * A segment over the memory of a buffer: an array's, a direct {@link ByteBuffer}'s or, for a buffer that wraps only
-     * an address, the address's, which then must stay valid as long as the segment is used.
+     * A segment over the off-heap memory of a buffer: a direct {@link ByteBuffer}'s or, for a buffer that wraps only an
+     * address, the address's, which then must stay valid as long as the segment is used.
      *
      * @param buffer to view.
      * @return a segment of the buffer's capacity at its first byte.
      */
     @SuppressWarnings("restricted")
-    static MemorySegment segmentOf(final DirectBuffer buffer)
+    private static MemorySegment segmentOf(final DirectBuffer buffer)
     {
-        final byte[] array = buffer.byteArray();
-        if (null != array)
-        {
-            return MemorySegment.ofArray(array).asSlice(buffer.wrapAdjustment(), buffer.capacity());
-        }
-
         final ByteBuffer byteBuffer = buffer.byteBuffer();
         if (null != byteBuffer && byteBuffer.isDirect())
         {
@@ -320,6 +344,11 @@ public final class ManyToOneRingBuffer implements RingBuffer
         }
 
         return MemorySegment.ofAddress(buffer.addressOffset()).reinterpret(buffer.capacity());
+    }
+
+    private static int typeOf(final AtomicBuffer buffer, final long message)
+    {
+        return buffer.getInt(typeOffset((int)message - HEADER_LENGTH));
     }
 
     /**
@@ -337,9 +366,9 @@ public final class ManyToOneRingBuffer implements RingBuffer
             this.buffer = buffer;
         }
 
-        public void onMessage(final int msgTypeId, final RingBufferReader reader, final long offset, final int length)
+        public void onMessage(final RingBufferReader reader, final long offset, final int length)
         {
-            handler.onMessage(msgTypeId, buffer, (int)offset, length);
+            handler.onMessage(typeOf(buffer, offset), buffer, (int)offset, length);
         }
     }
 }

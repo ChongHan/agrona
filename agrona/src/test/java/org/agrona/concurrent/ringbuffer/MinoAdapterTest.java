@@ -79,7 +79,6 @@ class MinoAdapterTest
             io.github.chonghan.mino.ringbuffer.RecordDescriptor.HEADER_LENGTH);
         assertEquals(RecordDescriptor.ALIGNMENT,
             io.github.chonghan.mino.ringbuffer.RecordDescriptor.ALIGNMENT);
-        assertEquals(RingBuffer.PADDING_MSG_TYPE_ID, MultiProducerRingBuffer.PADDING_MSG_TYPE_ID);
         assertEquals(RingBuffer.INSUFFICIENT_CAPACITY, MultiProducerRingBuffer.INSUFFICIENT_CAPACITY);
     }
 
@@ -96,10 +95,10 @@ class MinoAdapterTest
 
         final MutableInteger sum = new MutableInteger();
         assertEquals(2, consumer.newReader(
-            0, CleanedBy.READER, (msgTypeId, reader, offset, length) ->
-                sum.addAndGet(msgTypeId + (int)reader.segment().get(JAVA_LONG, offset)))
+            0, CleanedBy.READER, (reader, offset, length) ->
+                sum.addAndGet((int)reader.segment().get(JAVA_LONG, offset)))
             .read());
-        assertEquals(MSG_TYPE_ID + MSG_TYPE_ID + 1 + 84, sum.get());
+        assertEquals(84, sum.get());
         assertEquals(producer.producerPosition(), consumer.consumerPosition());
     }
 
@@ -110,13 +109,18 @@ class MinoAdapterTest
         final OneToOneRingBuffer consumer = new OneToOneRingBuffer(new UnsafeBuffer(memory.address(), TOTAL_LENGTH));
         final MemorySegment src = MemorySegment.ofArray(new long[]{ 42 });
 
-        assertTrue(producer.writer().write(MSG_TYPE_ID, src, 0, 8));
-        assertTrue(producer.writer().write(MSG_TYPE_ID + 1, src, 0, 8));
+        assertTrue(producer.writer().write(src, 0, 8));
+        producer.writer().abort(producer.writer().tryClaim(8)); // Agrona's padding too
+        assertTrue(producer.writer().write(src, 0, 8));
 
         final MutableInteger sum = new MutableInteger();
         assertEquals(2, consumer.read(
-            (msgTypeId, buffer, index, length) -> sum.addAndGet(msgTypeId + (int)buffer.getLong(index))));
-        assertEquals(MSG_TYPE_ID + MSG_TYPE_ID + 1 + 84, sum.get());
+            (msgTypeId, buffer, index, length) ->
+            {
+                assertEquals(1, msgTypeId);
+                sum.addAndGet((int)buffer.getLong(index));
+            }));
+        assertEquals(84, sum.get());
         assertEquals(producer.producerPosition(), consumer.consumerPosition());
     }
 
