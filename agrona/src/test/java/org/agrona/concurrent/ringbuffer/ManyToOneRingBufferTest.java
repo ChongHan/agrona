@@ -607,7 +607,7 @@ class ManyToOneRingBufferTest
     @Test
     void abortMarksUnusedSpaceAsPadding()
     {
-        final int index = 108;
+        final int index = 112;
         final int recordIndex = index - HEADER_LENGTH;
         final int recordLength = -11111;
         putRecord(recordIndex, recordLength, MSG_TYPE_ID);
