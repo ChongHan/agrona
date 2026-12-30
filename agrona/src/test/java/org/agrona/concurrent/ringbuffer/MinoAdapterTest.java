@@ -15,7 +15,7 @@
  */
 package org.agrona.concurrent.ringbuffer;
 
-import io.github.chonghan.mino.ringbuffer.CleanedBy;
+import io.github.chonghan.mino.ringbuffer.Consumer;
 import io.github.chonghan.mino.ringbuffer.MultiProducerRingBuffer;
 import org.agrona.collections.MutableInteger;
 import org.agrona.concurrent.ControlledMessageHandler;
@@ -95,11 +95,11 @@ class MinoAdapterTest
 
         final MutableInteger sum = new MutableInteger();
         assertEquals(2, consumer.newReader(
-            0, CleanedBy.READER, (reader, offset, length) ->
+            Consumer.only(), (reader, offset, length) ->
                 sum.addAndGet((int)reader.segment().get(JAVA_LONG, offset)))
             .read());
         assertEquals(84, sum.get());
-        assertEquals(producer.producerPosition(), consumer.consumerPosition());
+        assertEquals(producer.producerPosition(), consumer.slowestPosition());
     }
 
     @Test
@@ -117,7 +117,7 @@ class MinoAdapterTest
         assertEquals(2, consumer.read(
             (msgTypeId, buffer, index, length) ->
             {
-                assertEquals(1, msgTypeId);
+                assertEquals(ProcessHandle.current().pid(), msgTypeId);
                 sum.addAndGet((int)buffer.getLong(index));
             }));
         assertEquals(84, sum.get());

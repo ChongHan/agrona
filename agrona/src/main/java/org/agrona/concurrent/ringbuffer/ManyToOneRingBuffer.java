@@ -15,7 +15,7 @@
  */
 package org.agrona.concurrent.ringbuffer;
 
-import io.github.chonghan.mino.ringbuffer.CleanedBy;
+import io.github.chonghan.mino.ringbuffer.Consumer;
 import io.github.chonghan.mino.ringbuffer.MultiProducerRingBuffer;
 import io.github.chonghan.mino.ringbuffer.RingBufferReader;
 import io.github.chonghan.mino.ringbuffer.RingBufferWriter;
@@ -84,7 +84,7 @@ public final class ManyToOneRingBuffer implements RingBuffer
         ringBuffer = new MultiProducerRingBuffer(segmentOf(buffer));
         writer = ringBuffer.writer();
         readBridge = new ReadBridge(buffer);
-        reader = ringBuffer.newReader(0, CleanedBy.READER, readBridge);
+        reader = ringBuffer.newReader(Consumer.only(), readBridge);
     }
 
     /**
@@ -305,7 +305,7 @@ public final class ManyToOneRingBuffer implements RingBuffer
     @Override
     public long consumerPosition()
     {
-        return ringBuffer.consumerPosition();
+        return ringBuffer.slowestPosition();
     }
 
     /**
@@ -323,7 +323,7 @@ public final class ManyToOneRingBuffer implements RingBuffer
     @Override
     public boolean unblock()
     {
-        return ringBuffer.unblock(0);
+        return ringBuffer.unblock();
     }
 
     /**
