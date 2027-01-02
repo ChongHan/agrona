@@ -927,8 +927,8 @@ class ManyToOneRingBufferTest
         return Arrays.asList(
             Arguments.arguments(MIN_CAPACITY, 0),
             Arguments.arguments(MIN_CAPACITY * 2, HEADER_LENGTH),
-            Arguments.arguments(MIN_CAPACITY * 4, 8),
-            Arguments.arguments(1024, 128)
+            Arguments.arguments(MIN_CAPACITY * 4, 24),
+            Arguments.arguments(1024, 504)
         );
     }
 }
